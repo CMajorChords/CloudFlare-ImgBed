@@ -50,6 +50,8 @@ try {
     const sqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
         sqlite.exec(await readFile(join(fixture, 'database/init.sql'), 'utf8'));
+        sqlite.exec(`CREATE INDEX idx_files_tags ON files(tags);
+            INSERT INTO files(id, metadata) VALUES ('legacy/photo', '{"TimeStamp":1}')`);
         const db = getDatabase({ img_d1: sqlite });
         await db.put('manage@sysConfig@others', JSON.stringify({ webDAV: { enabled: true, username: 'dav-user', password: 'test-password' } }));
         await db.put('blobs/ab/test-image', '', { metadata: { Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png' } });
@@ -88,6 +90,14 @@ try {
         });
     });
 
+    const upgraded = new SqliteD1(join(fixture, 'data/database.sqlite'));
+    try {
+        assert.equal(await upgraded.prepare("SELECT directory FROM files WHERE id='legacy/photo'").first('directory'), 'legacy/');
+        assert.equal(await upgraded.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_files_tags'").first(), null);
+    } finally {
+        upgraded.db.close();
+    }
+
     const cases = [
         ['/', {}, 200],
         ['/index.html', {}, 200],
@@ -119,18 +129,29 @@ try {
             assert.equal(config.serverRuntime, 'node');
             assert.equal(config.supportsIndexRebuild, false);
         }
-        if (path.endsWith('action=info')) assert.equal(JSON.parse(body).databaseType, 'd1');
+        if (path.endsWith('action=info')) {
+            const info = JSON.parse(body);
+            assert.equal(info.databaseType, 'd1');
+            assert.equal(info.database.type, 'SQLite');
+            assert.equal(info.database.status, 'ready');
+        }
         if (path.endsWith('action=rebuild')) assert.match(body, /No action needed/);
         if (path.endsWith('/index/config')) assert.equal(JSON.parse(body).code, 'UNSUPPORTED');
     }
 
     const payload = Buffer.from([0, 255, 128, 13, 10, 45, 45, 0, 1]);
-    const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', powerShellForm(payload));
-    assert.equal(upload.status, 200);
-    const [{ src }] = await upload.json();
-    const download = await fetch(origin + src);
-    assert.equal(download.status, 200);
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+    const browser = new FormData();
+    browser.append('file', new Blob([payload]), 'image.png');
+    // 反向代理已设置 X-Real-IP 时，服务端会保留 Hono 的只读请求方法（#826）。
+    const proxied = { method: 'POST', headers: { 'X-Real-IP': '192.0.2.7' }, body: browser };
+    for (const init of [powerShellForm(payload), proxied]) {
+        const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', init);
+        assert.equal(upload.status, 200);
+        const [{ src }] = await upload.json();
+        const download = await fetch(origin + src);
+        assert.equal(download.status, 200);
+        assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+    }
 
     // 开启 CDN 后验证 /、/index.html、/dashboard 均能收到完整 HTML（含 #app，无 Content-Length 截断），以及 ?local=1 绕过。
     const enableSqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
