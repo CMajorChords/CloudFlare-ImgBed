@@ -57,6 +57,43 @@ describe('native file queries', () => {
         }
     });
 
+    it('orders folders by the latest matching file before and after enabling access summaries', async () => {
+        const files = [
+            { id: 'a/new', metadata: { TimeStamp: 8, Directory: 'a/', Label: 'adult' } },
+            { id: 'b/white', metadata: { TimeStamp: 7, Directory: 'b/', Label: 'adult', ListType: 'White' } },
+            { id: 'only-blocked/old', metadata: { TimeStamp: 6, ListType: 'Block' } },
+            { id: 'b/sub/blocked', metadata: { TimeStamp: 5, Directory: 'b/sub/', ListType: 'Block' } },
+            { id: 'only-normal/file', metadata: { TimeStamp: 4, Directory: 'only-normal/' } },
+            { id: 'a/old', metadata: { TimeStamp: 3 } },
+            { id: 'root', metadata: { TimeStamp: 2, ListType: 'Block' } },
+        ];
+        sqlite.exec('DELETE FROM file_summary_state');
+        for (const { id, metadata } of files) {
+            if (id.endsWith('/old')) {
+                sqlite.db.prepare('INSERT INTO files (id, metadata) VALUES (?, ?)').run(id, JSON.stringify(metadata));
+            } else {
+                await db.put(id, '', { metadata });
+            }
+        }
+        for (const ready of [false, true]) {
+            if (ready) sqlite.exec('INSERT INTO file_summary_state (ready) VALUES (1)');
+            for (const accessStatus of ['normal', 'blocked', ['normal', 'blocked']]) {
+                for (const options of [
+                    { withDirectoryCounts: true },
+                    { directory: 'a', countOnly: true },
+                    { directory: 'b/', withDirectoryCounts: true },
+                    { includeSubdirFiles: true, start: 1, count: 2 },
+                    { label: 'adult', withDirectoryCounts: true },
+                ]) {
+                    const query = { ...options, accessStatus };
+                    const actual = await db.queryFiles(query);
+                    const expected = queryIndexFiles(files, query, { indexLastUpdated: actual.indexLastUpdated });
+                    assert.deepEqual(actual, expected, JSON.stringify({ ready, query }));
+                }
+            }
+        }
+    });
+
     it('groups direct children and sorts tied directories by path across nested writes and deletes', async () => {
         for (const [id, TimeStamp] of [['a/f', 1], ['a-b/f', 1], ['a/nested/f', 2]]) {
             const Directory = id.slice(0, id.lastIndexOf('/') + 1);
@@ -114,17 +151,26 @@ describe('native file queries', () => {
         const page = await db.listFilesByIP(ip, 1, 1);
         assert.equal(page.total, 2);
         assert.deepEqual(page.files.map(file => file.id), ['old']);
+        const oldest = await db.listFilesByIP(ip, 0, 1, 'asc');
+        assert.deepEqual(oldest, page);
         const result = await db.queryFiles({ projection: 'public', search: 'new' });
         assert.deepEqual(result.files[0].metadata, { TimeStamp: 2, FileType: 'image/jpeg' });
     });
 
     it('paginates equal timestamps without skipping or repeating files', async () => {
         const ids = Array.from({ length: 1005 }, (_, i) => 'album/' + String(i).padStart(4, '0'));
-        for (const id of ids) await db.put(id, '', { metadata: { Directory: 'album/', TimeStamp: 1 } });
+        const ip = '192.0.2.1';
+        sqlite.db.prepare(`
+            INSERT INTO files (id, metadata, directory, timestamp, upload_ip)
+            SELECT value, json_object('Directory', 'album/', 'TimeStamp', 1, 'UploadIP', @ip), 'album/', 1, @ip
+            FROM json_each(@ids)
+        `).run({ ip, ids: JSON.stringify(ids) });
         const query = { directory: 'album/' };
         const page = await db.queryFiles({ ...query, start: 999, count: 5 });
         assert.deepEqual(page.files.map(file => file.id), ids.slice(999, 1004));
         const all = await db.queryFiles({ ...query, start: 999, count: -1 });
         assert.deepEqual(all.files.map(file => file.id), ids);
+        const ascending = await db.listFilesByIP(ip, 1, ids.length, 'asc');
+        assert.deepEqual(ascending.files.map(file => file.id), ids.slice(0, -1).reverse());
     });
 });

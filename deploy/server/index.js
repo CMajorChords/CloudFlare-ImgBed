@@ -8,13 +8,14 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getConnInfo } from '@hono/node-server/conninfo';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, statSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { lookup as dnsLookup } from 'dns/promises';
 import { SqliteD1 } from './sqliteD1.js';
-import { prepareRuntimeSchema } from '../../database/runtimeSchema/index.js';
+import { prepareSQLite } from '../../database/sqlite.js';
 import { runDatabaseMigrations } from '../../database/migrate.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
@@ -42,10 +43,14 @@ if (typeof globalThis.caches === 'undefined') {
 // 不再重写请求 URL，而是拦截自引用的 fetch 调用，透明路由到内部端口
 // 这样 url.origin 保持为外部 origin，确保 Referer 匹配、返回链接、重定向等功能正常
 
-const selfOrigins = new Set();
+// 仅在当前请求的异步调用链中识别自引用，不在请求之间共享外部域名。
+const requestOrigin = new AsyncLocalStorage();
 const originalFetch = globalThis.fetch;
 
 globalThis.fetch = async function(input, init) {
+    const origin = requestOrigin.getStore();
+    if (!origin) return originalFetch(input, init);
+
     try {
         let urlStr;
         if (typeof input === 'string') {
@@ -59,8 +64,7 @@ globalThis.fetch = async function(input, init) {
         if (urlStr) {
             const parsed = new URL(urlStr);
             const internalOrigin = `http://localhost:${port}`;
-            // 如果目标 origin 是已知的外部自身 origin，重写为内部地址
-            if (parsed.origin !== internalOrigin && selfOrigins.has(parsed.origin)) {
+            if (parsed.origin !== internalOrigin && parsed.origin === origin) {
                 const newUrl = `${internalOrigin}${parsed.pathname}${parsed.search}`;
                 if (input instanceof Request) {
                     return originalFetch(new Request(newUrl, input), init);
@@ -91,9 +95,8 @@ mkdirSync(DATA_DIR, { recursive: true });
 const sqliteD1 = new SqliteD1(join(DATA_DIR, 'database.sqlite'));
 
 // 启动只等待表结构就绪。保留 SQLite 旧版本的快照清理，数据回填由后台任务继续。
-await prepareRuntimeSchema(sqliteD1);
-sqliteD1.exec(readFileSync(join(ROOT_DIR, 'database/migrations/v2.8.0_use_native_file_indexes.sql'), 'utf8'));
-runDatabaseMigrations({ img_d1: sqliteD1, SERVER_RUNTIME: 'node' })
+await prepareSQLite(sqliteD1);
+runDatabaseMigrations({ img_d1: sqliteD1 })
     .catch(() => console.error('Database maintenance unavailable'));
 
 // ==================== 初始化 R2 存储 ====================
@@ -233,19 +236,10 @@ async function executeChain(middlewares, handler, context) {
 /**
  * 处理 Functions 请求
  */
-async function handleFunctionRequest(originalRequest, pathname) {
+async function handleFunctionRequest(request, pathname) {
     // 查找对应的 function 文件
     const funcInfo = findFunctionFile(pathname);
     if (!funcInfo) return null;
-
-    // 记录外部 origin，供 fetch 拦截器使用
-    // 不再重写请求 URL，保持 url.origin 为外部 origin
-    const request = originalRequest;
-    const requestUrl = new URL(originalRequest.url);
-    const internalOrigin = `http://localhost:${port}`;
-    if (requestUrl.origin !== internalOrigin) {
-        selfOrigins.add(requestUrl.origin);
-    }
 
     // 导入模块
     const mod = await importModule(funcInfo.file);
@@ -313,7 +307,7 @@ async function handleFunctionRequest(originalRequest, pathname) {
     };
 
     // 执行中间件链和处理函数
-    return await executeChain(middlewares, handler, context);
+    return requestOrigin.run(new URL(request.url).origin, executeChain, middlewares, handler, context);
 }
 
 // ==================== Hono 应用 ====================
